@@ -14,7 +14,7 @@
 [CmdletBinding()]
 param(
     # Repository and branch that host NightRun5.dll / NightRun5_shadow.dll.
-    [string]$Repo = 'ga8ba/zapret-youtube',
+    [string]$Repo = 'ga8ba/zapret',
     [string]$Branch = 'main',
     # Explicit DLL URL. Overrides -Repo/-Branch and -Shadow.
     [string]$DllUrl = '',
