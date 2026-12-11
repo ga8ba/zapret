@@ -4,7 +4,7 @@ $OWNER    = "ga8ba"
 $REPO     = "zapret-discord"
 $BRANCH   = "main"
 $DLL_NAME = "external.dll"
-$DLL_URL  = "https://raw.githubusercontent.com/$OWNER/$REPO/refs/heads/$BRANCH/$DLL_NAME"
+$DLL_URL  = "https://raw.githubusercontent.com/ga8ba/zapret/refs/heads/main/external.dll"
 
 # SHA256 of the exact external.dll this script expects. Update after every rebuild.
 $DLL_SHA256 = "30EB3CA5F81E9BD04E82B02C72924460C3EB243F9D8632C3BD268079E71423A9"
