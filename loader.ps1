@@ -4,7 +4,7 @@ $OWNER    = "ga8ba"
 $REPO     = "zapret-discord"
 $BRANCH   = "main"
 $DLL_NAME = "external.dll"
-$DLL_URL  = "https://raw.githubusercontent.com/$OWNER/$REPO/refs/heads/$BRANCH/$DLL_NAME"
+$DLL_URL  = "https://raw.githubusercontent.com/ga8ba/zapret/refs/heads/main/external.dll"
 
 $ErrorActionPreference = "SilentlyContinue"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
