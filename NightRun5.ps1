@@ -12,8 +12,8 @@
 
 [CmdletBinding()]
 param(
-    [string]$DllUrl = 'https://github.com/ga8ba/zapret-discord/raw/refs/heads/main/NightRun5_shadow.dll',
-    # Local test path, for example: -DllPath .\build\NightRun5.dll
+    [string]$DllUrl = 'https://github.com/ga8ba/zapret-discord/raw/refs/heads/main/NightRun4.dll',
+    # Local test path, for example: -DllPath .\build\NightRun4.dll
     [string]$DllPath = '',
     [switch]$KeepConsole
 )
