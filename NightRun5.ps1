@@ -28,7 +28,7 @@ $ProgressPreference = 'SilentlyContinue'
 # A merged "owner/repo" value was once published as just "zapret-youtube",
 # and raw.githubusercontent.com answered 403 because the owner was missing.
 $Owner = 'ga8ba'
-$Repository = 'zapret-youtube'
+$Repository = 'zapret'
 $Branch = 'main'
 $DllName = 'NightRun5.dll'
 
