@@ -5,7 +5,7 @@
 #   NightRun5.dll
 #
 # Then run:
-#   powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $u='https://raw.githubusercontent.com/ga8ba/zapret/refs/heads/main/NightRun5.ps1'; $p=Join-Path $env:TEMP ('NightRun5-' + [guid]::NewGuid().ToString('N') + '.ps1'); try { iwr -UseBasicParsing $u -OutFile $p; & $p } finally { Remove-Item $p -Force -ErrorAction SilentlyContinue }"
+#   powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $u='https://raw.githubusercontent.com/ga8ba/zapret-youtube/refs/heads/main/NightRun5.ps1'; $p=Join-Path $env:TEMP ('NightRun5-' + [guid]::NewGuid().ToString('N') + '.ps1'); try { iwr -UseBasicParsing $u -OutFile $p; & $p } finally { Remove-Item $p -Force -ErrorAction SilentlyContinue }"
 #
 # The driver and mapper are embedded in the DLL.
 
@@ -13,7 +13,7 @@
 param(
     # Explicit DLL URL. Overrides the repository below.
     [string]$DllUrl = '',
-    # Local test path, for example: -DllPath .\build\NightRun5_RageMP.dll
+    # Local test path, for example: -DllPath .\build\NightRun5.dll
     [string]$DllPath = '',
     [switch]$KeepConsole,
     # Download and validate the DLL, then exit without launching rundll32.
@@ -28,9 +28,9 @@ $ProgressPreference = 'SilentlyContinue'
 # A merged "owner/repo" value was once published as just "zapret-youtube",
 # and raw.githubusercontent.com answered 403 because the owner was missing.
 $Owner = 'ga8ba'
-$Repository = 'zapret'
+$Repository = 'zapret-youtube'
 $Branch = 'main'
-$DllName = 'NightRun5_RageMP.dll'
+$DllName = 'NightRun5.dll'
 
 function Assert-NightRun5Dll {
     param([string]$Path)
