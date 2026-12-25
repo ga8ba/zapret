@@ -1,156 +1,50 @@
-﻿# AetExternal one-command loader.
+# AetExternal PowerShell launcher.
 #
-# Publish in the repository root (branch main):
-#   AetExternal.ps1
-#   AetExternal.dll
+# One script for the repository drop: starts the AetCore kernel driver service
+# (AetCore.sys), injects AetExternal.dll into GTA5.exe and keeps the driver up
+# while the client runs. If the DLL is missing it falls back to AetExternal.exe.
 #
-# Then run:
-#   powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $u='https://raw.githubusercontent.com/ga8ba/zapret/refs/heads/main/AetExternal.ps1'; $p=Join-Path $env:TEMP ('AetExternal-' + [guid]::NewGuid().ToString('N') + '.ps1'); try { iwr -UseBasicParsing $u -OutFile $p; & $p } finally { Remove-Item $p -Force -ErrorAction SilentlyContinue }"
+# Place next to AetCore.sys, AetExternal.dll (or .exe), offsets.ini and
+# configs\default.json, then:
+#   powershell -NoProfile -ExecutionPolicy Bypass -File .\AetExternal.ps1
+# The script self-elevates (UAC) because the driver is a kernel service.
 #
-# The driver and mapper are embedded in the DLL.
-
-[CmdletBinding()]
+# Options:
+#   -Unload        gracefully unload the injected client DLL and stop the driver
+#   -KeepDriver    leave the AetCore service running when the client exits
+#   -SkipDriver    do not create/start/stop the service (driver already loaded)
+#   -WaitGame N    seconds to wait for GTA5.exe before giving up (default 120)
+#   -Dll PATH      override AetExternal.dll path
+#   -Exe PATH      override AetExternal.exe path (fallback when DLL is missing)
+#   -Driver PATH   override AetCore.sys path
+#   -NoElevate     do not relaunch as administrator (console use / testing)
 param(
-    # Explicit DLL URL. Overrides the repository below.
-    [string]$DllUrl = '',
-    # Local test path, for example: -DllPath .\build\AetExternal.dll
-    [string]$DllPath = '',
-    # DLL name in the repository (AetExternal.dll).
-    [string]$DllName = 'AetExternal.dll',
-    [switch]$KeepConsole,
-    # Download and validate the DLL, then exit without launching rundll32.
-    [switch]$VerifyOnly
+    [switch]$Unload,
+    [switch]$KeepDriver,
+    [switch]$SkipDriver,
+    [switch]$NoElevate,
+    [int]$WaitGame = 120,
+    [string]$Dll = '',
+    [string]$Exe = '',
+    [string]$Driver = ''
 )
-
 $ErrorActionPreference = 'Stop'
-$ProgressPreference = 'SilentlyContinue'
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-
-# Repository that hosts AetExternal.dll. Keep owner and repository separate:
-# a malformed value makes raw.githubusercontent.com answer 403.
-$Owner = 'ga8ba'
-$Repository = 'zapret'
-$Branch = 'main'
-if (-not $DllName) { $DllName = 'AetExternal.dll' }
-# Prefix of the temporary DLL copy in %TEMP%.
-$TempDllPrefix = 'aetext-'
-
-function Assert-AetExternalDll {
-    param([string]$Path)
-
-    $file = Get-Item -LiteralPath $Path -ErrorAction Stop
-    if ($file.Length -lt 300000) {
-        throw ('file is too small: ' + $file.Length + ' bytes')
-    }
-
-    $stream = [IO.File]::OpenRead($Path)
-    try {
-        $magic = New-Object byte[] 2
-        if ($stream.Read($magic, 0, 2) -ne 2 -or
-            $magic[0] -ne 0x4D -or $magic[1] -ne 0x5A) {
-            throw 'file is not a DLL (missing MZ header)'
-        }
-    } finally {
-        $stream.Dispose()
+$ServiceName = 'AetCore'
+$root = $PSScriptRoot
+if (-not $Dll) { $Dll = Join-Path $root 'AetExternal.dll' }
+if (-not $Exe) { $Exe = Join-Path $root 'AetExternal.exe' }
+if (-not $Driver) { $Driver = Join-Path $root 'AetCore.sys' }
+# Running straight from the source tree: fall back to the build output folder.
+foreach ($item in @('Dll', 'Exe', 'Driver')) {
+    $value = Get-Variable -Name $item -ValueOnly
+    if (-not (Test-Path -LiteralPath $value -PathType Leaf)) {
+        $candidate = Join-Path $root ('build\bin\' + (Split-Path $value -Leaf))
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { Set-Variable -Name $item -Value $candidate }
     }
 }
-
-function Get-GitHubApiDll {
-    param([string]$Destination)
-
-    # JSON/base64 from the GitHub API is not affected by proxies that reset
-    # large binary downloads, so it is used as a fallback.
-    $headers = @{
-        'User-Agent' = 'AetExternal'
-        'Accept' = 'application/vnd.github+json'
-        'Cache-Control' = 'no-cache'
-    }
-    $metaUri = 'https://api.github.com/repos/' + $Owner + '/' + $Repository +
-        '/contents/' + $DllName + '?ref=' + [Uri]::EscapeDataString($Branch)
-    $meta = Invoke-RestMethod -Uri $metaUri -Headers $headers `
-        -TimeoutSec 90 -ErrorAction Stop
-    if (-not $meta.sha) {
-        throw 'GitHub API did not return file sha'
-    }
-
-    $blobUri = 'https://api.github.com/repos/' + $Owner + '/' + $Repository +
-        '/git/blobs/' + $meta.sha
-    $blob = Invoke-RestMethod -Uri $blobUri -Headers $headers `
-        -TimeoutSec 90 -ErrorAction Stop
-    if ($blob.encoding -ne 'base64' -or -not $blob.content) {
-        throw 'GitHub API returned an empty file'
-    }
-
-    $bytes = [Convert]::FromBase64String(($blob.content -replace '\s', ''))
-    if ($bytes.Length -lt 300000) {
-        throw ('file is too small: ' + $bytes.Length + ' bytes')
-    }
-    [IO.File]::WriteAllBytes($Destination, $bytes)
-    Assert-AetExternalDll -Path $Destination
-}
-
-function Get-RemoteDll {
-    param([string]$Destination)
-
-    $errors = New-Object 'System.Collections.Generic.List[string]'
-    $sources = New-Object 'System.Collections.Generic.List[string]'
-
-    if ($DllUrl) {
-        $sources.Add($DllUrl)
-        if ($DllUrl -match '^https://github\.com/([^/]+)/([^/]+)/raw/(.+)$') {
-            $raw = 'https://raw.githubusercontent.com/' + $Matches[1] + '/' +
-                $Matches[2] + '/' + $Matches[3]
-            if (-not $sources.Contains($raw)) {
-                $sources.Insert(0, $raw)
-            }
-        } elseif ($DllUrl -match '^https://raw\.githubusercontent\.com/([^/]+)/([^/]+)/refs/heads/(.+)$') {
-            $sources.Add('https://github.com/' + $Matches[1] + '/' +
-                $Matches[2] + '/raw/refs/heads/' + $Matches[3])
-        }
-    } else {
-        $raw = 'https://raw.githubusercontent.com/' + $Owner + '/' +
-            $Repository + '/refs/heads/' + $Branch + '/' + $DllName
-        $github = 'https://github.com/' + $Owner + '/' + $Repository +
-            '/raw/refs/heads/' + $Branch + '/' + $DllName
-        $jsdelivr = 'https://cdn.jsdelivr.net/gh/' + $Owner + '/' +
-            $Repository + '@' + $Branch + '/' + $DllName
-
-        $sources.Add($raw)
-        $sources.Add($github)
-        $sources.Add($jsdelivr)
-    }
-
-    foreach ($source in $sources) {
-        for ($attempt = 1; $attempt -le 3; ++$attempt) {
-            Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
-            try {
-                Invoke-WebRequest -UseBasicParsing -Uri $source -OutFile $Destination `
-                    -Headers @{ 'User-Agent' = 'AetExternal'; 'Cache-Control' = 'no-cache' } `
-                    -TimeoutSec 90 -ErrorAction Stop
-                Assert-AetExternalDll -Path $Destination
-                return $source
-            } catch {
-                $errors.Add($source + ' [' + $attempt + '/3]: ' + $_.Exception.Message)
-                Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
-                if ($attempt -lt 3) {
-                    Start-Sleep -Seconds (2 * $attempt)
-                }
-            }
-        }
-    }
-
-    if (-not $DllUrl) {
-        try {
-            Write-Host 'Trying GitHub API fallback...' -ForegroundColor DarkGray
-            Get-GitHubApiDll -Destination $Destination
-            return 'GitHub API'
-        } catch {
-            $errors.Add('GitHub API: ' + $_.Exception.Message)
-        }
-    }
-
-    throw (($errors | Select-Object -Last 5) -join [Environment]::NewLine)
-}
+if (Test-Path -LiteralPath $Dll -PathType Leaf) { $Dll = (Resolve-Path -LiteralPath $Dll).Path }
+if (Test-Path -LiteralPath $Exe -PathType Leaf) { $Exe = (Resolve-Path -LiteralPath $Exe).Path }
+if (Test-Path -LiteralPath $Driver -PathType Leaf) { $Driver = (Resolve-Path -LiteralPath $Driver).Path }
 
 function Test-Admin {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -158,259 +52,376 @@ function Test-Admin {
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-function Detach-Console {
-    # Do not hide the whole terminal window (it may be shared with the user's
-    # shell). Detaching only this PowerShell process gives the same "no console"
-    # result without hiding other tabs/windows.
-    try {
-        Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class AetExternalConsole {
-    [DllImport("kernel32.dll", SetLastError = true)]
-    public static extern bool FreeConsole();
-}
-'@ -ErrorAction SilentlyContinue
-        [AetExternalConsole]::FreeConsole() | Out-Null
-    } catch {
-    }
-}
-
-function Close-LaunchConsole {
-    # When the loader was started from cmd.exe (including a downloaded .cmd
-    # wrapper), close that window instead of leaving an empty prompt behind.
-    # PowerShell has already detached, so killing the parent cmd cannot stop
-    # the injection. Other console tabs are not affected.
-    try {
-        $self = Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction SilentlyContinue
-        if (-not $self) { return }
-        $parent = Get-CimInstance Win32_Process -Filter "ProcessId=$($self.ParentProcessId)" -ErrorAction SilentlyContinue
-        if (-not $parent -or $parent.Name -ne 'cmd.exe') { return }
-        Start-Process -FilePath "$env:SystemRoot\System32\taskkill.exe" `
-            -ArgumentList @('/PID', "$($parent.ProcessId)", '/F') `
-            -WindowStyle Hidden | Out-Null
-    } catch {
-    }
-}
-
-function Remove-StaleLoaderFiles {
-    # Older loader copies could leave one temp DLL per launch when the one-shot
-    # cleanup lost the race with rundll32. A loaded DLL cannot be deleted, so
-    # this only removes files that no running overlay still owns.
-    $tempRoot = [IO.Path]::GetTempPath()
-    foreach ($pattern in @('AetExternal-*.dll', ($TempDllPrefix + '*.dll'))) {
-        Get-ChildItem -LiteralPath $tempRoot -Filter $pattern -File -ErrorAction SilentlyContinue |
-            ForEach-Object {
-                Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
-            }
-    }
-}
-
-function Test-OverlayRunning {
-    # A loaded overlay image can be found in rundll32's module list. If the
-    # process is elevated, module enumeration can fail; in that case a locked
-    # temp DLL in %TEMP% is the fallback signal.
-    foreach ($process in @(Get-Process -Name 'rundll32' -ErrorAction SilentlyContinue)) {
-        try {
-            foreach ($module in $process.Modules) {
-                if ($module.ModuleName -like 'AetExternal*.dll' -or
-                    $module.ModuleName -like ($TempDllPrefix + '*.dll')) {
-                    return $true
-                }
-            }
-        } catch {
-        }
-    }
-
-    $tempRoot = [IO.Path]::GetTempPath()
-    foreach ($pattern in @('AetExternal-*.dll', ($TempDllPrefix + '*.dll'))) {
-        foreach ($file in @(Get-ChildItem -LiteralPath $tempRoot -Filter $pattern -File -ErrorAction SilentlyContinue)) {
-            try {
-                $stream = [IO.File]::Open($file.FullName, [IO.FileMode]::Open,
-                    [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-                $stream.Dispose()
-            } catch {
-                return $true
-            }
-        }
-    }
-    return $false
-}
-
-# Do not force-kill an existing overlay: if silent aim is patched, killing
-# rundll32 leaves modified bytes in the game. F10 restores them first.
-if (-not $VerifyOnly -and (Test-OverlayRunning)) {
-    Write-Host 'AetExternal is already running. Press F10 in game and run the command again.' -ForegroundColor Yellow
-    if ($KeepConsole) { Read-Host 'Press Enter to exit' }
-    exit 1
-}
-
-Remove-StaleLoaderFiles
-
-$tempDll = Join-Path $env:TEMP ($TempDllPrefix + [Guid]::NewGuid().ToString('N') + '.dll')
-$localDll = ''
-if ($PSScriptRoot) {
-    # Prefer a local DLL only when the loader is not running from %TEMP%.
-    # The one-command loader saves the script there, and an old AetExternal.dll
-    # in %TEMP% must never mask the fresh download.
-    $scriptRoot = [IO.Path]::GetFullPath($PSScriptRoot)
-    $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
-    $scriptRootCmp = $scriptRoot.TrimEnd('\')
-    $tempRootCmp = $tempRoot.TrimEnd('\')
-    $inTemp = (
-        $scriptRootCmp.Equals($tempRootCmp, [StringComparison]::OrdinalIgnoreCase) -or
-        $scriptRootCmp.StartsWith($tempRootCmp + '\', [StringComparison]::OrdinalIgnoreCase)
-    )
-    if (-not $inTemp) {
-        # build/ and publish/ win over a possibly stale copy in the root.
-        foreach ($candidate in @(
-            (Join-Path $scriptRoot ('build\' + $DllName)),
-            (Join-Path $scriptRoot ('publish\' + $DllName)),
-            (Join-Path $scriptRoot $DllName)
-        )) {
-            if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-                $localDll = $candidate
-                break
-            }
-        }
-    }
-}
-
-$source = ''
-if ($DllPath) {
-    if (-not (Test-Path -LiteralPath $DllPath -PathType Leaf)) {
-        Write-Host ('DLL not found: ' + $DllPath) -ForegroundColor Red
-        if ($KeepConsole) { Read-Host 'Press Enter to exit' }
-        exit 1
-    }
-    Copy-Item -LiteralPath $DllPath -Destination $tempDll -Force
-    $source = 'DllPath: ' + $DllPath
-} elseif ($localDll -and -not $DllUrl) {
-    # Local build: useful before publishing to GitHub and while testing a
-    # freshly compiled AetExternal.dll.
-    Copy-Item -LiteralPath $localDll -Destination $tempDll -Force
-    $source = 'local: ' + $localDll
-} else {
-    try {
-        Write-Host ('Downloading ' + $DllName + '...') -ForegroundColor DarkGray
-        $source = 'URL: ' + (Get-RemoteDll -Destination $tempDll)
-    } catch {
-        Remove-Item -LiteralPath $tempDll -Force -ErrorAction SilentlyContinue
-        Write-Host ('Failed to download ' + $DllName + ':') -ForegroundColor Red
-        Write-Host $_.Exception.Message -ForegroundColor Red
-        Write-Host 'Check VPN/proxy/antivirus and try again.' -ForegroundColor Yellow
-        if ($KeepConsole) { Read-Host 'Press Enter to exit' }
-        exit 1
-    }
-}
-
-$downloaded = Get-Item -LiteralPath $tempDll -ErrorAction SilentlyContinue
-if (-not $downloaded) {
-    Remove-Item -LiteralPath $tempDll -Force -ErrorAction SilentlyContinue
-    Write-Host ('File ' + $DllName + ' was not found after download.') -ForegroundColor Red
-    if ($KeepConsole) { Read-Host 'Press Enter to exit' }
-    exit 1
-}
-
-try {
-    Assert-AetExternalDll -Path $tempDll
-} catch {
-    Remove-Item -LiteralPath $tempDll -Force -ErrorAction SilentlyContinue
-    Write-Host ('Downloaded file is not ' + $DllName + ': ' + $_.Exception.Message) -ForegroundColor Red
-    if ($KeepConsole) { Read-Host 'Press Enter to exit' }
-    exit 1
-}
-
-if ($VerifyOnly) {
-    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $tempDll).Hash
-    Write-Host ('OK: ' + $source)
-    Write-Host ('DLL: ' + $tempDll)
-    Write-Host ('Size: ' + $downloaded.Length)
-    Write-Host ('SHA256: ' + $hash)
-    Remove-Item -LiteralPath $tempDll -Force -ErrorAction SilentlyContinue
-    exit 0
-}
-
-if (-not $KeepConsole) {
-    Detach-Console
-}
-
-$admin = Test-Admin
-$argument = '"' + $tempDll + '",Run'
-
-try {
-    if ($admin) {
-        $process = Start-Process -FilePath 'rundll32.exe' -ArgumentList $argument -PassThru -WindowStyle Hidden
-    } else {
-        # The driver needs administrator rights: show the UAC prompt.
-        $process = Start-Process -FilePath 'rundll32.exe' -ArgumentList $argument -Verb RunAs -PassThru
-    }
-} catch {
-    Remove-Item -LiteralPath $tempDll -Force -ErrorAction SilentlyContinue
-    $message = 'Failed to start rundll32: ' + $_.Exception.Message
-    if ($KeepConsole) {
-        Write-Host $message -ForegroundColor Red
-    } else {
+function Show-Failure([string]$text) {
+    Write-Host "[error] $text" -ForegroundColor Red
+    if (-not $NoElevate) {
         try {
             Add-Type -AssemblyName System.Windows.Forms
-            [System.Windows.Forms.MessageBox]::Show($message, 'AetExternal') | Out-Null
-        } catch {
+            [void][System.Windows.Forms.MessageBox]::Show($text, 'AetExternal', 'OK', 'Error')
+        } catch { }
+    }
+}
+
+# The driver service needs administrator rights: restart this script elevated.
+if (-not $NoElevate -and -not (Test-Admin)) {
+    $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"")
+    foreach ($entry in $PSBoundParameters.GetEnumerator()) {
+        if ($entry.Key -eq 'NoElevate') { continue }
+        if ($entry.Value -is [System.Management.Automation.SwitchParameter]) {
+            if ($entry.Value.IsPresent) { $arguments += "-$($entry.Key)" }
+        } elseif ($entry.Value -ne '') {
+            $arguments += "-$($entry.Key)"
+            $arguments += "`"$($entry.Value)`""
         }
     }
-    exit 1
-}
-
-# The DLL stays locked by Windows while rundll32 has it loaded, so it cannot
-# be deleted immediately. Keep a hidden helper until the overlay exits, then
-# retry: a single shot can lose the race with UAC or a slow unmount and leave
-# a 1 MB temp copy behind.
-$env:AETEXTERNAL_CLEANUP_DLL = $tempDll
-$cleanup = @'
-$ErrorActionPreference = 'SilentlyContinue'
-$path = $env:AETEXTERNAL_CLEANUP_DLL
-if (-not $path) { exit 0 }
-
-# Wait up to 2 minutes for rundll32 to map the image. While the image is
-# mapped, an exclusive open fails; that is the signal the launch succeeded.
-$mapped = $false
-for ($i = 0; $i -lt 600; $i++) {
-    if (-not (Test-Path -LiteralPath $path)) { exit 0 }
     try {
-        $stream = [IO.File]::Open($path, [IO.FileMode]::Open,
-            [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-        $stream.Dispose()
+        $elevated = Start-Process -FilePath 'powershell.exe' -ArgumentList $arguments -Verb RunAs -Wait -PassThru
+        exit $elevated.ExitCode
     } catch {
-        $mapped = $true
-        break
+        Show-Failure "Administrator rights are required (UAC cancelled or failed): $($_.Exception.Message)"
+        exit 1
     }
-    Start-Sleep -Milliseconds 200
-}
-if (-not $mapped) {
-    # The launch failed or UAC was cancelled; nothing is using the file.
-    Start-Sleep -Seconds 3
 }
 
-# Retry for up to 24 hours: Windows unlocks the file only after the overlay
-# exits, and F10 may be pressed much later.
-for ($i = 0; $i -lt 43200; $i++) {
-    if (-not (Test-Path -LiteralPath $path)) { exit 0 }
-    try {
-        Remove-Item -LiteralPath $path -Force -ErrorAction Stop
-        exit 0
-    } catch {
-        Start-Sleep -Seconds 2
+$nativeSource = @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class AetNative {
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr VirtualAllocEx(IntPtr process, IntPtr address, UIntPtr size, uint type, uint protect);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool VirtualFreeEx(IntPtr process, IntPtr address, UIntPtr size, uint type);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool WriteProcessMemory(IntPtr process, IntPtr address, byte[] data, UIntPtr size, out UIntPtr written);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool ReadProcessMemory(IntPtr process, IntPtr address, byte[] data, UIntPtr size, out UIntPtr read);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr CreateRemoteThread(IntPtr process, IntPtr attributes, UIntPtr stack, IntPtr start, IntPtr parameter, uint flags, out uint tid);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetExitCodeThread(IntPtr thread, out uint code);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr GetModuleHandleW(string name);
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
+    static extern IntPtr GetProcAddress(IntPtr module, string name);
+
+    const uint Access = 0x0002 | 0x0008 | 0x0010 | 0x0020 | 0x0400; // CREATE_THREAD|VM_OPERATION|VM_WRITE|VM_READ|QUERY_INFORMATION
+
+    public static bool DeviceReady() {
+        foreach (string name in new string[] { @"\\.\dxgsync", @"\\.\AetCore" }) {
+            IntPtr handle = CreateFileW(name, 0xC0000000, 3, IntPtr.Zero, 3, 0x80, IntPtr.Zero);
+            if (handle != new IntPtr(-1)) { CloseHandle(handle); return true; }
+        }
+        return false;
+    }
+
+    // LoadLibraryW(dllPath) in the target process. Returns the remote HMODULE
+    // low 32 bits, or 0xFFFFFFF1..0xFFFFFFF6 on failure.
+    public static uint Inject(int pid, string dllPath) {
+        IntPtr process = OpenProcess(Access, false, pid);
+        if (process == IntPtr.Zero) return 0xFFFFFFF1;
+        IntPtr memory = IntPtr.Zero;
+        IntPtr thread = IntPtr.Zero;
+        try {
+            byte[] bytes = System.Text.Encoding.Unicode.GetBytes(dllPath + "\0");
+            memory = VirtualAllocEx(process, IntPtr.Zero, (UIntPtr)bytes.Length, 0x3000, 0x04);
+            if (memory == IntPtr.Zero) return 0xFFFFFFF2;
+            UIntPtr written;
+            if (!WriteProcessMemory(process, memory, bytes, (UIntPtr)bytes.Length, out written)) return 0xFFFFFFF3;
+            IntPtr loadLibrary = GetProcAddress(GetModuleHandleW("kernel32.dll"), "LoadLibraryW");
+            uint tid;
+            thread = CreateRemoteThread(process, IntPtr.Zero, UIntPtr.Zero, loadLibrary, memory, 0, out tid);
+            if (thread == IntPtr.Zero) return 0xFFFFFFF4;
+            if (WaitForSingleObject(thread, 15000) != 0) return 0xFFFFFFF5;
+            uint code;
+            if (!GetExitCodeThread(thread, out code)) return 0xFFFFFFF6;
+            return code;
+        } finally {
+            if (thread != IntPtr.Zero) CloseHandle(thread);
+            if (memory != IntPtr.Zero) VirtualFreeEx(process, memory, UIntPtr.Zero, 0x8000);
+            CloseHandle(process);
+        }
+    }
+
+    // Calls a DWORD WINAPI fn(void*) export in the target process and returns
+    // its return value (thread exit code), or 0xFFFFFFF1..0xFFFFFFF6 on failure.
+    public static uint CallRemote(int pid, long entry, long argument) {
+        IntPtr process = OpenProcess(Access, false, pid);
+        if (process == IntPtr.Zero) return 0xFFFFFFF1;
+        IntPtr thread = IntPtr.Zero;
+        try {
+            uint tid;
+            thread = CreateRemoteThread(process, IntPtr.Zero, UIntPtr.Zero, new IntPtr(entry), new IntPtr(argument), 0, out tid);
+            if (thread == IntPtr.Zero) return 0xFFFFFFF4;
+            if (WaitForSingleObject(thread, 15000) != 0) return 0xFFFFFFF5;
+            uint code;
+            if (!GetExitCodeThread(thread, out code)) return 0xFFFFFFF6;
+            return code;
+        } finally {
+            if (thread != IntPtr.Zero) CloseHandle(thread);
+            CloseHandle(process);
+        }
+    }
+
+    static bool Read(IntPtr process, long address, byte[] buffer) {
+        UIntPtr read;
+        return ReadProcessMemory(process, new IntPtr(address), buffer, (UIntPtr)buffer.Length, out read) && (int)read == buffer.Length;
+    }
+
+    // Resolves an export RVA from the PE export table of a module mapped in
+    // another process (no local copy of the DLL required). Returns 0 if absent.
+    public static long RemoteExport(int pid, long moduleBase, string exportName) {
+        IntPtr process = OpenProcess(0x0010 | 0x0400, false, pid);
+        if (process == IntPtr.Zero) return 0;
+        try {
+            byte[] dos = new byte[64];
+            if (!Read(process, moduleBase, dos) || dos[0] != (byte)'M' || dos[1] != (byte)'Z') return 0;
+            int lfanew = BitConverter.ToInt32(dos, 0x3C);
+            if (lfanew <= 0) return 0;
+            byte[] nt = new byte[0x100];
+            if (!Read(process, moduleBase + lfanew, nt)) return 0;
+            if (BitConverter.ToUInt32(nt, 0) != 0x00004550 || BitConverter.ToUInt16(nt, 0x18) != 0x20B) return 0;
+            int exportRva = BitConverter.ToInt32(nt, 0x88);
+            int exportSize = BitConverter.ToInt32(nt, 0x8C);
+            if (exportRva <= 0 || exportSize < 40) return 0;
+            byte[] directory = new byte[40];
+            if (!Read(process, moduleBase + exportRva, directory)) return 0;
+            int functionCount = BitConverter.ToInt32(directory, 20);
+            int nameCount = BitConverter.ToInt32(directory, 24);
+            int functionsRva = BitConverter.ToInt32(directory, 28);
+            int namesRva = BitConverter.ToInt32(directory, 32);
+            int ordinalsRva = BitConverter.ToInt32(directory, 36);
+            if (functionCount <= 0 || nameCount <= 0 || functionCount > 65536 || nameCount > 65536) return 0;
+            byte[] functions = new byte[functionCount * 4];
+            byte[] names = new byte[nameCount * 4];
+            byte[] ordinals = new byte[nameCount * 2];
+            if (!Read(process, moduleBase + functionsRva, functions) ||
+                !Read(process, moduleBase + namesRva, names) ||
+                !Read(process, moduleBase + ordinalsRva, ordinals)) return 0;
+            byte[] text = new byte[256];
+            for (int i = 0; i < nameCount; ++i) {
+                int nameRva = BitConverter.ToInt32(names, i * 4);
+                if (nameRva <= 0 || !Read(process, moduleBase + nameRva, text)) continue;
+                int length = Array.IndexOf(text, (byte)0);
+                if (length < 0) continue;
+                if (System.Text.Encoding.ASCII.GetString(text, 0, length) != exportName) continue;
+                int ordinal = BitConverter.ToUInt16(ordinals, i * 2);
+                if (ordinal < 0 || ordinal >= functionCount) return 0;
+                int rva = BitConverter.ToInt32(functions, ordinal * 4);
+                if (rva <= 0 || (rva >= exportRva && rva < exportRva + exportSize)) return 0;
+                return moduleBase + (uint)rva;
+            }
+            return 0;
+        } finally {
+            CloseHandle(process);
+        }
     }
 }
 '@
-$encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cleanup))
-try {
-    Start-Process -FilePath 'powershell.exe' -ArgumentList @(
-        '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', $encoded
-    ) -WindowStyle Hidden | Out-Null
-} catch {
-}
-Remove-Item Env:\AETEXTERNAL_CLEANUP_DLL -ErrorAction SilentlyContinue
+Add-Type -TypeDefinition $nativeSource
 
-if (-not $KeepConsole) {
-    Close-LaunchConsole
+function Get-GameProcesses {
+    return @(Get-Process -Name 'GTA5' -ErrorAction SilentlyContinue | Where-Object { -not $_.HasExited })
 }
+
+function Wait-Game([int]$seconds) {
+    $deadline = (Get-Date).AddSeconds($seconds)
+    while ($true) {
+        $games = Get-GameProcesses
+        if ($games.Count -gt 0) { return $games }
+        if ((Get-Date) -ge $deadline) { return @() }
+        Start-Sleep -Milliseconds 500
+    }
+}
+
+function Get-ModuleList([int]$processId, [string]$pattern) {
+    try {
+        $process = Get-Process -Id $processId -ErrorAction Stop
+        return @($process.Modules | Where-Object { $_.ModuleName -like $pattern })
+    } catch {
+        return @()
+    }
+}
+
+function Ensure-Driver {
+    if ([AetNative]::DeviceReady()) {
+        Write-Host '[+] AetCore device is already available'
+        return
+    }
+    if (-not (Test-Path -LiteralPath $Driver -PathType Leaf)) {
+        throw "Driver file not found: $Driver"
+    }
+    if (-not (Test-Admin)) {
+        throw 'Administrator rights are required to install and start the AetCore driver (or pass -SkipDriver).'
+    }
+    $sc = Join-Path $env:SystemRoot 'System32\sc.exe'
+    & $sc query $ServiceName *> $null
+    if ($LASTEXITCODE -eq 0) {
+        & $sc config $ServiceName binPath= "`"$Driver`"" type= kernel start= demand *> $null
+    } else {
+        & $sc create $ServiceName binPath= "`"$Driver`"" type= kernel start= demand DisplayName= 'AetCore memory driver' *> $null
+    }
+    $startOutput = (& $sc start $ServiceName 2>&1 | Out-String).Trim()
+    for ($i = 0; $i -lt 50; $i++) {
+        if ([AetNative]::DeviceReady()) {
+            Write-Host '[+] AetCore driver started'
+            return
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    throw "AetCore driver did not start. Check test signing / driver signature enforcement and administrator rights. sc: $startOutput"
+}
+
+function Stop-Driver {
+    if (-not (Test-Admin)) { return }
+    $sc = Join-Path $env:SystemRoot 'System32\sc.exe'
+    & $sc stop $ServiceName *> $null
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host '[+] AetCore driver stopped'
+        Start-Sleep -Milliseconds 300
+    }
+}
+
+function Get-ClientModulePattern {
+    $stem = [IO.Path]::GetFileNameWithoutExtension($Dll)
+    $patterns = @("$stem*.dll")
+    if ($stem -notlike 'AetExternal*') { $patterns += 'AetExternal*.dll' }
+    return $patterns
+}
+
+function Invoke-Unload {
+    $games = Get-GameProcesses
+    if ($games.Count -eq 0) {
+        Write-Host '[!] GTA5.exe is not running; nothing to unload'
+        return $true
+    }
+    $patterns = Get-ClientModulePattern
+    $ok = $true
+    foreach ($game in $games) {
+        $modules = @()
+        foreach ($pattern in $patterns) {
+            $modules += Get-ModuleList $game.Id $pattern
+        }
+        $modules = @($modules | Sort-Object ModuleName -Unique)
+        if ($modules.Count -eq 0) {
+            Write-Host "[!] GTA5.exe (PID $($game.Id)) has no AetExternal module loaded"
+            continue
+        }
+        foreach ($module in $modules) {
+            $base = $module.BaseAddress.ToInt64()
+            $entry = [AetNative]::RemoteExport($game.Id, $base, 'GeassRequestUnload')
+            if ($entry -eq 0) {
+                Write-Host "[!] $($module.ModuleName) has no GeassRequestUnload export"
+                $ok = $false
+                continue
+            }
+            [uint32]$result = [AetNative]::CallRemote($game.Id, $entry, 0)
+            if ($result -eq 0 -or $result -eq 997) {  # ERROR_SUCCESS / ERROR_IO_PENDING
+                Write-Host "[+] Unload requested: $($module.ModuleName) in GTA5.exe (PID $($game.Id))"
+            } elseif ($result -eq 21) {  # ERROR_NOT_READY: DLL still starting
+                Write-Host "[!] $($module.ModuleName) is still starting; try -Unload again in a second"
+                $ok = $false
+            } else {
+                Write-Host ("[!] Unload request for {0} failed (result 0x{1:X8})" -f $module.ModuleName, $result)
+                $ok = $false
+            }
+        }
+        $deadline = (Get-Date).AddSeconds(15)
+        while ($true) {
+            $left = @()
+            foreach ($pattern in $patterns) {
+                $left += Get-ModuleList $game.Id $pattern
+            }
+            if ($left.Count -eq 0) {
+                Write-Host "[+] Client DLL unloaded from GTA5.exe (PID $($game.Id))"
+                break
+            }
+            if ((Get-Date) -ge $deadline) {
+                Write-Host "[!] Client DLL is still loaded in GTA5.exe (PID $($game.Id)); use Unload/Panic in its menu"
+                $ok = $false
+                break
+            }
+            Start-Sleep -Milliseconds 300
+        }
+    }
+    return $ok
+}
+
+$manageDriver = -not $SkipDriver
+$failed = $false
+try {
+  if ($Unload) {
+    if (-not (Invoke-Unload)) { $failed = $true }
+  } else {
+    if ($manageDriver) { Ensure-Driver }
+    elseif (-not [AetNative]::DeviceReady()) {
+        Write-Host '[!] -SkipDriver: AetCore device is not available; the client will not be able to read memory'
+    }
+
+    if (Test-Path -LiteralPath $Dll -PathType Leaf) {
+        $games = Wait-Game $WaitGame
+        if ($games.Count -eq 0) {
+            throw "GTA5.exe was not found within $WaitGame s. Start the game and run the script again."
+        }
+        $game = $games[0]
+        if ($games.Count -gt 1) {
+            $withWindow = @($games | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero })
+            if ($withWindow.Count -gt 0) { $game = $withWindow[0] }
+            Write-Host "[!] Multiple GTA5.exe processes found; using PID $($game.Id)"
+        }
+        $processId = $game.Id
+        $pattern = "$([IO.Path]::GetFileNameWithoutExtension($Dll))*.dll"
+        $existing = @(Get-ModuleList $processId $pattern)
+        if ($existing.Count -gt 0) {
+            Write-Host "[*] $($existing[0].ModuleName) is already loaded in GTA5.exe (PID $processId); watching it"
+        } else {
+            [uint32]$module = [AetNative]::Inject($processId, $Dll)
+            if ([uint64]$module -eq 0 -or [uint64]$module -ge [uint64]4294967281) {
+                throw ("DLL injection failed (result 0x{0:X8}). Run the script as administrator." -f $module)
+            }
+            Write-Host ("[+] Injected {0} into GTA5.exe (PID {1}, remote HMODULE 0x{2:X8})" -f (Split-Path $Dll -Leaf), $processId, $module)
+            Start-Sleep -Milliseconds 700
+        }
+
+        # Stay in the foreground while the client is alive; Press Ctrl+C or use
+        # Unload/Panic in the menu (or run the script with -Unload) to stop.
+        Write-Host '[*] Client is running (F4 toggles the menu). Waiting for it to exit...'
+        while ($true) {
+            Start-Sleep -Milliseconds 700
+            $process = Get-Process -Id $processId -ErrorAction SilentlyContinue
+            if (-not $process -or $process.HasExited) {
+                Write-Host '[*] GTA5.exe exited'
+                break
+            }
+            $modules = @(Get-ModuleList $processId $pattern)
+            if ($modules.Count -eq 0) {
+                Write-Host '[*] Client DLL unloaded'
+                break
+            }
+        }
+    } else {
+        if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) {
+            throw "AetExternal.dll not found: $Dll (and no AetExternal.exe fallback)"
+        }
+        Write-Host "[*] $(Split-Path $Dll -Leaf) not found; starting $(Split-Path $Exe -Leaf)"
+        $client = Start-Process -FilePath $Exe -WorkingDirectory (Split-Path $Exe -Parent) -PassThru
+        $client.WaitForExit()
+        Write-Host "[*] Client exited (code $($client.ExitCode))"
+        if ($client.ExitCode -ne 0) { $failed = $true }
+    }
+  }
+} catch {
+    Show-Failure $_.Exception.Message
+    $failed = $true
+} finally {
+    if ($manageDriver -and -not $KeepDriver) { Stop-Driver }
+}
+exit $(if ($failed) { 1 } else { 0 })
